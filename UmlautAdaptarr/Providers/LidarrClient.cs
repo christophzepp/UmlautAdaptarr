@@ -1,6 +1,7 @@
-﻿using Microsoft.Extensions.Caching.Memory;
+﻿using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
-using Newtonsoft.Json;
 using UmlautAdaptarr.Models;
 using UmlautAdaptarr.Options.ArrOptions.InstanceOptions;
 using UmlautAdaptarr.Services;
@@ -10,11 +11,16 @@ namespace UmlautAdaptarr.Providers;
 
 public class LidarrClient : ArrClientBase
 {
-    private readonly IMemoryCache _cache;
+    // Project the JSON stream into the few fields used for matching. No full response
+    // strings, dynamic JSON trees or IMemoryCache entries survive an artist request.
+    private sealed record Artist(int Id);
+    private sealed record AlbumArtist(string? ArtistName);
+    private sealed record Album(string? Title, AlbumArtist? Artist);
+
     private readonly CacheService _cacheService;
     private readonly IHttpClientFactory _clientFactory;
     private readonly ILogger<LidarrClient> _logger;
-    private readonly string _mediaType = "audio";
+    private const string MediaType = "audio";
 
     public LidarrClient([ServiceKey] string instanceName,
         IHttpClientFactory clientFactory,
@@ -24,145 +30,90 @@ public class LidarrClient : ArrClientBase
     {
         _clientFactory = clientFactory;
         _cacheService = cacheService;
-        _cache = cache;
         _logger = logger;
         InstanceName = instanceName;
         Options = options.Get(InstanceName);
-        _logger.LogInformation($"Init Lidarr ({InstanceName})");
     }
 
     public LidarrInstanceOptions Options { get; init; }
 
+    public override Task<IEnumerable<SearchItem>> FetchAllItemsAsync() =>
+        FetchAllItemsAsync(CancellationToken.None);
 
-    public override async Task<IEnumerable<SearchItem>> FetchAllItemsAsync()
+    public async Task<IEnumerable<SearchItem>> FetchAllItemsAsync(CancellationToken cancellationToken)
     {
-        var httpClient = _clientFactory.CreateClient();
+        cancellationToken.ThrowIfCancellationRequested();
+        using var client = _clientFactory.CreateClient("Lidarr");
+        var artists = await ReadArrayAsync<Artist>(client, "artist", cancellationToken);
+        _logger.LogInformation("Fetched {Count} artists from Lidarr.", artists.Length);
+
+        // Only hand the caller a complete candidate snapshot. A failed artist request
+        // must never replace a previously successful catalogue with a partial one.
         var items = new List<SearchItem>();
-
-        try
+        var seen = new HashSet<int>();
+        foreach (var artist in artists)
         {
-            var lidarrArtistsUrl = $"{Options.Host}/api/v1/artist?apikey={Options.ApiKey}";
-            _logger.LogInformation(
-                $"Fetching all artists from Lidarr ({InstanceName}) : {UrlUtilities.RedactApiKey(lidarrArtistsUrl)}");
-            var artistsApiResponse = await httpClient.GetStringAsync(lidarrArtistsUrl);
-            var artists = JsonConvert.DeserializeObject<List<dynamic>>(artistsApiResponse);
+            if (artist is not { Id: > 0 } || !seen.Add(artist.Id))
+                throw new InvalidDataException("Invalid or duplicate Lidarr artist ID.");
 
-            if (artists == null)
+            var albums = await ReadArrayAsync<Album>(client, $"album?artistId={artist.Id}", cancellationToken);
+            foreach (var album in albums)
             {
-                _logger.LogError($"Lidarr ({InstanceName}) artists API request resulted in null");
-                return items;
+                cancellationToken.ThrowIfCancellationRequested();
+                var artistName = album?.Artist?.ArtistName;
+                var title = album?.Title;
+                if (string.IsNullOrWhiteSpace(artistName) || string.IsNullOrWhiteSpace(title))
+                    throw new InvalidDataException($"Missing Lidarr artist name or album title for artist ID {artist.Id}.");
+
+                var externalId = $"{artistName} {title}".GetLidarrTitleForExternalId();
+                items.Add(new SearchItem(artist.Id, externalId, title, title, null, MediaType,
+                    aliases: null, expectedAuthor: artistName));
             }
-
-            _logger.LogInformation($"Successfully fetched {artists.Count} artists from Lidarr ({InstanceName}).");
-            foreach (var artist in artists)
-            {
-                var artistId = (int)artist.id;
-
-                var lidarrAlbumUrl = $"{Options.Host}/api/v1/album?artistId={artistId}&apikey={Options.ApiKey}";
-
-                // TODO add caching here
-                // Disable cache for now as it can result in problems when adding new albums that aren't displayed on the artists page initially
-                //if (cache.TryGetValue(lidarrAlbumUrl, out List<dynamic>? albums))
-                //{
-                //    logger.LogInformation($"Using cached albums for {UrlUtilities.RedactApiKey(lidarrAlbumUrl)}");
-                //}
-                //else
-                //{
-                _logger.LogInformation(
-                    $"Fetching all albums from artistId {artistId} from Lidarr ({InstanceName}) : {UrlUtilities.RedactApiKey(lidarrAlbumUrl)}");
-                var albumApiResponse = await httpClient.GetStringAsync(lidarrAlbumUrl);
-                var albums = JsonConvert.DeserializeObject<List<dynamic>>(albumApiResponse);
-                //}
-
-                if (albums == null)
-                {
-                    _logger.LogWarning(
-                        $"Lidarr ({InstanceName}) album API request for artistId {artistId} resulted in null");
-                    continue;
-                }
-
-                _logger.LogInformation(
-                    $"Successfully fetched {albums.Count} albums for artistId {artistId} from Lidarr ({InstanceName}).");
-
-                // Cache albums for 3 minutes
-                _cache.Set(lidarrAlbumUrl, albums, TimeSpan.FromMinutes(3));
-
-                foreach (var album in albums)
-                {
-                    var artistName = (string)album.artist.artistName;
-                    var albumTitle = (string)album.title;
-
-                    var expectedTitle = $"{artistName} {albumTitle}";
-
-                    string[]? aliases = null;
-
-                    // Abuse externalId to set the search string Lidarr uses
-                    var externalId = expectedTitle.GetLidarrTitleForExternalId();
-
-                    var searchItem = new SearchItem
-                    (
-                        artistId,
-                        externalId,
-                        albumTitle,
-                        albumTitle,
-                        null,
-                        aliases: aliases,
-                        mediaType: _mediaType,
-                        expectedAuthor: artistName
-                    );
-
-                    items.Add(searchItem);
-                }
-            }
-
-            _logger.LogInformation($"Finished fetching all items from Lidarr ({InstanceName})");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError($"Error fetching all artists from Lidarr ({InstanceName}) : {ex.Message}");
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        _logger.LogInformation("Fetched {Count} albums from Lidarr.", items.Count);
         return items;
     }
 
-    public override async Task<SearchItem?> FetchItemByExternalIdAsync(string externalId)
+    private async Task<T[]> ReadArrayAsync<T>(HttpClient client, string resource, CancellationToken cancellationToken)
     {
+        // With ResponseHeadersRead the normal HttpClient timeout ends at the headers.
+        // Apply the same deadline to the body, independently for each request.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(client.Timeout);
         try
         {
-            // For now we have to fetch all items every time
-            // TODO if possible look at the author in search query and only update for author
-            var searchItems = await FetchAllItemsAsync();
-            foreach (var searchItem in searchItems ?? [])
-                try
-                {
-                    _cacheService.CacheSearchItem(searchItem);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex,
-                        $"An error occurred while caching search item with ID {searchItem.ArrId} in Lidarr ({InstanceName}).");
-                }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError($"Error fetching single artist from Lidarr ({InstanceName}) : {ex.Message}");
-        }
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{Options.Host.TrimEnd('/')}/api/v1/{resource}");
+            request.Headers.Add("X-Api-Key", Options.ApiKey);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (response.StatusCode != HttpStatusCode.OK)
+                throw new HttpRequestException("Unexpected Lidarr response.", null, response.StatusCode);
 
-        return null;
+            return await response.Content.ReadFromJsonAsync<T[]>(deadline.Token)
+                ?? throw new InvalidDataException("Null Lidarr response.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            // The background service logs exceptions. Do not retain request URLs or response contents.
+            var status = ex.StatusCode is { } code ? $" (HTTP {(int)code})" : "";
+            throw new HttpRequestException($"Lidarr {resource} request failed{status}.", null, ex.StatusCode);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new InvalidDataException($"Lidarr {resource} request failed ({ex.GetType().Name}).");
+        }
     }
 
-    public override async Task<SearchItem?> FetchItemByTitleAsync(string title)
-    {
-        try
-        {
-            // this should never be called at the moment
-            throw new NotImplementedException();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError($"Error fetching single artist from Lidarr ({InstanceName}): {ex.Message}");
-        }
+    // An external ID here is a normalized search phrase, not a Lidarr record ID.
+    // Unknown phrases fall through to the regular search until the next scheduled sync.
+    public override Task<SearchItem?> FetchItemByExternalIdAsync(string externalId) =>
+        Task.FromResult(_cacheService.GetSearchItemByExternalId(MediaType, externalId));
 
-        return null;
-    }
+    public override Task<SearchItem?> FetchItemByTitleAsync(string title) =>
+        Task.FromResult(_cacheService.SearchItemByTitle(MediaType, title));
 }

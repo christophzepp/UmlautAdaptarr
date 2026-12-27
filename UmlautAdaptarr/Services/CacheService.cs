@@ -7,28 +7,50 @@ namespace UmlautAdaptarr.Services
 	public partial class CacheService(IMemoryCache cache)
     {
         private readonly Dictionary<string, HashSet<string>> VariationIndex = [];
-        private readonly Dictionary<string, List<(HashSet<string> TitleVariations, string CacheKey)>> BookVariationIndex = [];
-        private readonly Dictionary<string, List<(HashSet<string> TitleVariations, string CacheKey)>> AudioVariationIndex = [];
+        private readonly AuthorTitleIndex _books = new();
+        private AuthorTitleIndex _audio = new();
         private const int VARIATION_LOOKUP_CACHE_LENGTH = 5;
 		private const string TitleRenamePrefix = "title_rename_";
 		private static readonly TimeSpan TitleRenameCacheDuration = TimeSpan.FromHours(12);
 
-		public void CacheSearchItem(SearchItem item)
+        public (int Items, int Variants) ReplaceAudioIndex(IEnumerable<SearchItem> items)
         {
-            var prefix = item.MediaType;
-            var cacheKey = $"{prefix}_extid_{item.ExternalId}";
-            cache.Set(cacheKey, item);
-            if (item.MediaType == "audio")
+            // Build off to the side. If enumeration or normalization fails,
+            // readers keep using the previous complete catalogue.
+            var next = new AuthorTitleIndex();
+            foreach (var item in items)
             {
-                CacheAudioSearchItem(item, cacheKey);
-                return;
-            }
-            else if (item.MediaType == "book")
-            {
-                    CacheBookSearchItem(item, cacheKey);
-                    return;
+                if (item.MediaType != "audio")
+                    throw new ArgumentException("Expected only audio items.", nameof(items));
+
+                next.Upsert(item);
             }
 
+            if (next.Count == 0)
+                throw new InvalidDataException("No usable Lidarr keys.");
+
+            var counts = (next.Count, next.VariantCount);
+            Volatile.Write(ref _audio, next);
+            return counts;
+        }
+
+        public void CacheSearchItem(SearchItem item)
+        {
+            // A late per-request write must never resurrect a removed album.
+            // ReplaceAudioIndex is the sole writer for both audio lookups.
+            var prefix = item.MediaType;
+            if (prefix == "audio")
+                return;
+
+            if (prefix == "book")
+            {
+                lock (_books)
+                    _books.Upsert(item);
+                return;
+            }
+
+            var cacheKey = $"{prefix}_extid_{item.ExternalId}";
+            cache.Set(cacheKey, item);
             var normalizedTitle = item.Title.RemoveAccentButKeepGermanUmlauts().ToLower();
 
             cache.Set($"{prefix}_title_{normalizedTitle}", item);
@@ -40,46 +62,13 @@ namespace UmlautAdaptarr.Services
                 cache.Set(cacheKey, item);
 
                 // Indexing by prefix
-                var indexPrefix = normalizedVariation[..Math.Min(VARIATION_LOOKUP_CACHE_LENGTH, variation.Length)].ToLower();
-                if (!VariationIndex.ContainsKey(indexPrefix))
+                var indexPrefix = normalizedVariation[..Math.Min(VARIATION_LOOKUP_CACHE_LENGTH, normalizedVariation.Length)];
+                lock (VariationIndex)
                 {
-                    VariationIndex[indexPrefix] = [];
+                    if (!VariationIndex.TryGetValue(indexPrefix, out var keys))
+                        VariationIndex[indexPrefix] = keys = [];
+                    keys.Add(cacheKey);
                 }
-                VariationIndex[indexPrefix].Add(cacheKey);
-            }
-        }
-
-        public void CacheAudioSearchItem(SearchItem item, string cacheKey)
-        {
-            // Index author and title variations
-            foreach (var authorVariation in item.AuthorMatchVariations)
-            {
-                var normalizedAuthor = authorVariation.NormalizeForComparison();
-
-                if (!AudioVariationIndex.ContainsKey(normalizedAuthor))
-                {
-                    AudioVariationIndex[normalizedAuthor] = [];
-                }
-
-                var titleVariations = item.TitleMatchVariations.Select(titleMatchVariation => titleMatchVariation.NormalizeForComparison()).ToHashSet();
-                AudioVariationIndex[normalizedAuthor].Add((titleVariations, cacheKey));
-            }
-        }
-
-        public void CacheBookSearchItem(SearchItem item, string cacheKey)
-        {
-            // Index author and title variations
-            foreach (var authorVariation in item.AuthorMatchVariations)
-            {
-                var normalizedAuthor = authorVariation.NormalizeForComparison();
-
-                if (!BookVariationIndex.ContainsKey(normalizedAuthor))
-                {
-                    BookVariationIndex[normalizedAuthor] = [];
-                }
-
-                var titleVariations = item.TitleMatchVariations.Select(titleMatchVariation => titleMatchVariation.NormalizeForComparison()).ToHashSet();
-                BookVariationIndex[normalizedAuthor].Add((titleVariations, cacheKey));
             }
         }
 
@@ -87,9 +76,13 @@ namespace UmlautAdaptarr.Services
         {
             var normalizedTitle = title.RemoveAccentButKeepGermanUmlauts().ToLower();
 
-            if (mediaType == "audio" || mediaType == "book")
+            if (mediaType == "audio")
+                return Volatile.Read(ref _audio).Find(normalizedTitle.NormalizeForComparison());
+
+            if (mediaType == "book")
             {
-                return FindBestMatchForBooksAndAudio(normalizedTitle.NormalizeForComparison(), mediaType);
+                lock (_books)
+                    return _books.Find(normalizedTitle.NormalizeForComparison());
             }
 
             // Use the first few characters of the normalized title for cache prefix search
@@ -99,7 +92,11 @@ namespace UmlautAdaptarr.Services
             var bestVariationMatchLength = 0;
             HashSet<string> checkedSearchItems = [];
 
-            if (VariationIndex.TryGetValue(cacheSearchPrefix, out var cacheKeys))
+            string[]? cacheKeys;
+            lock (VariationIndex)
+                cacheKeys = VariationIndex.GetValueOrDefault(cacheSearchPrefix)?.ToArray();
+
+            if (cacheKeys != null)
             {
                 foreach (var cacheKey in cacheKeys)
                 {
@@ -144,6 +141,15 @@ namespace UmlautAdaptarr.Services
 
         public SearchItem? GetSearchItemByExternalId(string mediaType, string externalId)
         {
+            if (mediaType == "audio")
+                return Volatile.Read(ref _audio).ById(externalId);
+
+            if (mediaType == "book")
+            {
+                lock (_books)
+                    return _books.ById(externalId);
+            }
+
             if (cache.TryGetValue($"{mediaType}_extid_{externalId}", out SearchItem? item))
             {
                 return item;
@@ -153,46 +159,20 @@ namespace UmlautAdaptarr.Services
 
         public SearchItem? GetSearchItemByTitle(string mediaType, string title)
         {
-            var normalizedTitle = title.RemoveAccentButKeepGermanUmlauts().ToLower();
-
-
-            if (mediaType == "generic")
+            if (mediaType == "audio")
             {
-                // TODO
+                var snapshot = Volatile.Read(ref _audio);
+                return snapshot.ById(title.GetLidarrTitleForExternalId())
+                    ?? snapshot.Find(title.NormalizeForComparison());
             }
 
+            var normalizedTitle = title.RemoveAccentButKeepGermanUmlauts().ToLower();
             cache.TryGetValue($"{mediaType}_var_{normalizedTitle}", out SearchItem? item);
             if (item == null)
             {
                 cache.TryGetValue($"{mediaType}_title_{normalizedTitle}", out item);
             }
             return item;
-        }
-
-        private SearchItem? FindBestMatchForBooksAndAudio(string normalizedOriginalTitle, string mediaType)
-        {
-            var index = mediaType == "audio" ? AudioVariationIndex : BookVariationIndex;
-            
-            foreach (var authorEntry in index)
-            {
-                if (normalizedOriginalTitle.Contains(authorEntry.Key))
-                {
-                    var sortedEntries = authorEntry.Value.OrderByDescending(entry => entry.TitleVariations.FirstOrDefault()?.Length).ToList();
-
-                    foreach (var (titleVariations, cacheKey) in sortedEntries)
-                    {
-                        if (titleVariations.Any(normalizedOriginalTitle.Contains))
-                        {
-                            if (cache.TryGetValue(cacheKey, out SearchItem? item))
-                            {
-                                return item;
-                            }
-                        }
-                    }
-                }
-            }
-
-            return null;
         }
 
 		public void CacheTitleRename(string changedTitle, string originalTitle)

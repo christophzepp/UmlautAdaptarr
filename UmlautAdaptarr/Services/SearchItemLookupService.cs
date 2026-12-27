@@ -33,18 +33,8 @@ namespace UmlautAdaptarr.Services
                     }
                     break;
                 case "audio":
-
-                    var lidarrInstances = arrApplicationFactory.LidarrInstances;
-
-                    if (lidarrInstances.Any())
-                    {
-                        foreach (var lidarrClient in lidarrInstances)
-                        {
-                            await lidarrClient.FetchItemByExternalIdAsync(externalId);
-                            fetchedItem = cacheService.GetSearchItemByExternalId(mediaType, externalId);
-                        }
-                    }
-                    break;
+                    // A miss must never trigger a full sync in a search request.
+                    return null;
                 case "book":
 
                     var readarrInstances = arrApplicationFactory.ReadarrInstances;

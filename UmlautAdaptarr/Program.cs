@@ -35,6 +35,14 @@ internal class Program
             return handler;
         });
 
+        // The Lidarr API key must never be forwarded to another location.
+        builder.Services.AddHttpClient("Lidarr").ConfigurePrimaryHttpMessageHandler(() =>
+            new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                AutomaticDecompression = DecompressionMethods.All
+            });
+
         builder.Services.AddMemoryCache(options =>
         {
             // TODO cache size limit? option?
@@ -106,7 +114,7 @@ internal class Program
             .ReadFrom.Configuration(configuration)
             .WriteTo.Console(outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
 
-#if RELEASE
+#if !DEBUG
                 .Filter.ByExcluding(Matching.FromSource("Microsoft.AspNetCore.Mvc"))
                 .Filter.ByExcluding(Matching.FromSource("Microsoft.AspNetCore.Routing"))
                 .Filter.ByExcluding(Matching.FromSource("Microsoft.AspNetCore.Diagnostics"))

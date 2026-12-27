@@ -11,6 +11,8 @@ public class ArrSyncBackgroundService(
 {
     public ArrApplicationFactory ArrApplicationFactory { get; } = arrApplicationFactory;
 
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
+    private DateTimeOffset _nextLidarrSync;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -20,7 +22,7 @@ public class ArrSyncBackgroundService(
         while (!stoppingToken.IsCancellationRequested)
         {
             logger.LogInformation("ArrSyncBackgroundService is running.");
-            var syncSuccess = await FetchAndUpdateDataAsync();
+            var syncSuccess = await FetchAndUpdateDataAsync(stoppingToken, scheduled: true);
             logger.LogInformation("ArrSyncBackgroundService has completed an iteration.");
 
             if (syncSuccess)
@@ -49,40 +51,34 @@ public class ArrSyncBackgroundService(
         logger.LogInformation("ArrSyncBackgroundService is stopping.");
     }
 
-    private async Task<bool> FetchAndUpdateDataAsync()
+    internal async Task<bool> FetchAndUpdateDataAsync(CancellationToken stoppingToken, bool scheduled = false)
     {
+        if (!await _syncGate.WaitAsync(0, stoppingToken))
+            return false;
+
         try
         {
             var success = true;
-
-
             if (ArrApplicationFactory.SonarrInstances.Any())
-            {
-                var syncSuccess = await FetchItemsFromSonarrAsync();
-                success = success && syncSuccess;
-            }
-
+                success &= await FetchItemsFromSonarrAsync();
             if (ArrApplicationFactory.ReadarrInstances.Any())
+                success &= await FetchItemsFromReadarrAsync();
+            // An unrelated retry should not scan a healthy music library again.
+            if (ArrApplicationFactory.LidarrInstances.Any() &&
+                (!scheduled || DateTimeOffset.UtcNow >= _nextLidarrSync))
             {
-                var syncSuccess = await FetchItemsFromReadarrAsync();
-                success = success && syncSuccess;
+                var refreshed = await FetchItemsFromLidarrAsync(stoppingToken);
+                if (refreshed)
+                    _nextLidarrSync = DateTimeOffset.UtcNow.AddHours(12);
+                success &= refreshed;
             }
-
-            if (ArrApplicationFactory.ReadarrInstances.Any())
-            {
-                var syncSuccess = await FetchItemsFromLidarrAsync();
-                success = success && syncSuccess;
-            }
-
 
             return success;
         }
-        catch (Exception ex)
+        finally
         {
-            logger.LogError(ex, "An error occurred while fetching items from the Arrs.");
+            _syncGate.Release();
         }
-
-        return false;
     }
 
     private async Task<bool> FetchItemsFromSonarrAsync()
@@ -109,27 +105,35 @@ public class ArrSyncBackgroundService(
         return false;
     }
 
-    private async Task<bool> FetchItemsFromLidarrAsync()
+    private async Task<bool> FetchItemsFromLidarrAsync(CancellationToken stoppingToken)
     {
         try
         {
             var items = new List<SearchItem>();
-
-            foreach (var lidarrClient in ArrApplicationFactory.LidarrInstances)
+            foreach (var client in ArrApplicationFactory.LidarrInstances)
             {
-                var result = await lidarrClient.FetchAllItemsAsync();
-                items = items.Union(result).ToList();
+                var before = items.Count;
+                items.AddRange(await client.FetchAllItemsAsync(stoppingToken));
+                if (items.Count == before)
+                    throw new InvalidDataException("Empty Lidarr catalogue.");
             }
 
-            UpdateSearchItems(items);
-            return items?.Any() ?? false;
+            stoppingToken.ThrowIfCancellationRequested();
+            var counts = cacheService.ReplaceAudioIndex(items);
+            logger.LogInformation(
+                "Lidarr catalogue published: {Albums} albums, {Keys} keys, {Variants} variants.",
+                items.Count, counts.Items, counts.Variants);
+            return true;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            logger.LogError(ex, "An error occurred while updating search item from Lidarr.");
+            throw;
         }
-
-        return false;
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            logger.LogError("Lidarr refresh failed ({Error}). Previous index retained.", ex.GetType().Name);
+            return false;
+        }
     }
 
     private async Task<bool> FetchItemsFromReadarrAsync()
@@ -149,7 +153,7 @@ public class ArrSyncBackgroundService(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "An error occurred while updating search item from Lidarr.");
+            logger.LogError(ex, "An error occurred while updating search item from Readarr.");
         }
 
         return false;

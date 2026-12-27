@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!UmlautAdaptarr/
+!UmlautAdaptarr/**/*.cs
+!UmlautAdaptarr/UmlautAdaptarr.csproj
+!UmlautAdaptarr/appsettings.json
+!tests/
+!tests/CatalogChecks/
+!tests/CatalogChecks/Program.cs
+!tests/CatalogChecks/CatalogChecks.csproj
+**/bin
+**/obj
+**/.git
+**/.env*
+**/*.user
+**/appsettings.*.json
+**/Properties/launchSettings.json

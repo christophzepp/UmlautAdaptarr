@@ -24,8 +24,11 @@ public class GlobalInstanceOptionsValidator : AbstractValidator<GlobalInstanceOp
                 .NotEmpty().WithMessage("ApiKey is required when Enabled is true.");
 
             RuleFor(x => x)
+                // Lidarr is queried in the background with a header credential.
+                // Its availability must not prevent the proxy from starting.
                 .MustAsync(BeReachable)
-                .WithMessage("Host/Url is not reachable. Please check your Host or your UmlautAdaptrr Settings");
+                .WithMessage("Host/Url is not reachable. Please check your Host or your UmlautAdaptrr Settings")
+                .When(x => x is not LidarrInstanceOptions);
         });
     }
 

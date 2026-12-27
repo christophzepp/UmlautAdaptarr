@@ -1,5 +1,33 @@
 # UmlautAdaptarr
 
+## Lidarr-Katalogkorrektur · v0.7.6-lidarr.1
+
+Dieser GitHub-Fork von [PCJones/UmlautAdaptarr](https://github.com/PCJones/UmlautAdaptarr) baut auf [0c1321b](https://github.com/PCJones/UmlautAdaptarr/commit/0c1321b7c6ed528b3dd79b30748d4ee93eb0087f) auf. Der folgende Build enthält die Korrektur. Die in der ursprünglichen Anleitung genannten Images von PCJones enthalten die Änderungen dieses Forks nicht.
+
+- Der Abgleich liest nur Künstler-ID, Künstlername und Albumtitel ein. Vollständige Albumantworten werden nicht zwischengespeichert.
+- Erst nach einem vollständigen Abgleich ersetzt ein neuer Index den letzten gültigen Stand. Fehlerhafte Antworten oder ein unerwartet leerer Katalog lassen den bisherigen Index bestehen.
+- Bei fehlenden Suchbegriffen läuft die normale Indexersuche weiter. Neu hinzugefügte Titel erhalten ihre Varianten beim nächsten erfolgreichen Abgleich, regulär nach zwölf Stunden.
+- Die Lidarr-Integration arbeitet unabhängig von der Aktivierung von Readarr. Die Lidarr-Adresse muss direkt erreichbar sein, da der Client keine HTTP-Weiterleitungen mit dem API-Schlüssel verfolgt.
+- Das Protokoll meldet nach erfolgreichem Einlesen die Anzahl der Alben, Suchschlüssel und Varianten. Gleichlautende normalisierte Suchbegriffe können sich einen Schlüssel teilen.
+
+### Build und Test des Forks
+
+Im Stammverzeichnis des ausgecheckten Forks ausführen. Docker und ein Internetzugang für die Basisimages und NuGet-Pakete werden für den Build benötigt. Der Lasttest arbeitet mit künstlichen Daten und ohne Netzwerk.
+
+```sh
+docker build --target catalog-checks -t umlautadaptarr:checks .
+docker run --rm --network none --memory 1g umlautadaptarr:checks --large
+docker build -t umlautadaptarr:0.7.6-lidarr.1 .
+```
+
+Der Lasttest prüft drei Durchläufe mit je 75.000 Veröffentlichungen. Alternativ lässt sich die Testsuite mit `dotnet run --project tests/CatalogChecks -c Release -- --large` ausführen. Der Build vergleicht die geprüfte Programmbibliothek mit der ausgelieferten. Das Laufzeitimage enthält keine Testdaten.
+
+Für Compose das lokal erstellte Image `umlautadaptarr:0.7.6-lidarr.1` mit `pull_policy: never` einsetzen. Die bestehende Konfiguration bleibt erhalten. Für den Musikabgleich werden `Lidarr__Enabled=true`, `Lidarr__Host` und `Lidarr__ApiKey` benötigt. Zugangsdaten ausschließlich lokal bereitstellen. Vor dem Wechsel das bisherige Image und die Konfiguration für einen Rückweg aufbewahren. Der Abgleich ist erfolgreich, wenn das Protokoll `Lidarr catalogue published` und die erwartete Anzahl an Alben meldet.
+
+---
+
+## Ursprüngliche Projektbeschreibung
+
  A tool to work around Sonarr, Radarr, Lidarr and Readarrs problems with foreign languages.
 
 ## Detailed English description coming soon
