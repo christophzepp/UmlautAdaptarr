@@ -1,0 +1,92 @@
+name: Publish UmlautAdaptarr to GHCR
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-latest
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'christophzepp/UmlautAdaptarr' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/christophzepp/umlautadaptarr
+      SOURCE: https://github.com/christophzepp/UmlautAdaptarr
+    steps:
+      - name: Select the latest published release from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-lidarr\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == release && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Only the latest stable release is eligible."
+            exit 0
+          fi
+          git init -q
+          git remote add origin "$SOURCE.git"
+          git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/release-source" "refs/tags/$tag:refs/tags/$tag"
+          rev=$(git rev-parse "refs/tags/$tag^{commit}")
+          git merge-base --is-ancestor "$rev" refs/remotes/origin/release-source
+          git checkout --detach "$rev"
+          echo "REVISION=$rev" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+
+      - name: Test the catalogue and build the runtime image
+        if: env.REVISION != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target catalog-checks --build-arg SOURCE_REVISION="$REVISION" -t ua-checks .
+          docker run --rm --network none --memory 1g --memory-swap 1g ua-checks --large
+          docker build --target runtime --build-arg SOURCE_REVISION="$REVISION" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.description=UmlautAdaptarr fork with Lidarr catalogue fixes" \
+            -t "$IMAGE:$VERSION" .
+          docker run --rm --network none --entrypoint sha256sum "$IMAGE:$VERSION" /app/UmlautAdaptarr.dll
+
+      - name: Publish the version and revision before promoting latest
+        if: env.REVISION != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version="$IMAGE:$VERSION"
+          if docker pull "$version" >"$DOCKER_CONFIG/pull.log" 2>&1; then
+            [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$version")" == "$REVISION" ]]
+          elif grep -Eiq "manifest unknown|not found|name unknown" "$DOCKER_CONFIG/pull.log"; then
+            docker push "$version"
+          else
+            cat "$DOCKER_CONFIG/pull.log" >&2
+            exit 1
+          fi
+          docker tag "$version" "$IMAGE:sha-$REVISION"
+          docker push "$IMAGE:sha-$REVISION"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" == "v$VERSION" ]]
+          docker tag "$version" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          docker pull "$IMAGE:latest"
+          [[ "$(docker image inspect -f '{{.Id}}' "$IMAGE:latest")" == "$(docker image inspect -f '{{.Id}}' "$version")" ]]
+          docker image inspect -f '{{json .RepoDigests}}' "$version"

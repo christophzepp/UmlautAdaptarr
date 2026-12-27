@@ -10,7 +10,23 @@ Dieser GitHub-Fork von [PCJones/UmlautAdaptarr](https://github.com/PCJones/Umlau
 - Die Lidarr-Integration arbeitet unabhängig von der Aktivierung von Readarr. Die Lidarr-Adresse muss direkt erreichbar sein, da der Client keine HTTP-Weiterleitungen mit dem API-Schlüssel verfolgt.
 - Das Protokoll meldet nach erfolgreichem Einlesen die Anzahl der Alben, Suchschlüssel und Varianten. Gleichlautende normalisierte Suchbegriffe können sich einen Schlüssel teilen.
 
-### Build und Test des Forks
+### Docker-Image aus der GitHub Container Registry
+
+Für Linux auf AMD64 lässt sich der Fork direkt mit Docker Compose verwenden.
+
+```yaml
+services:
+  umlautadaptarr:
+    image: ghcr.io/christophzepp/umlautadaptarr:latest
+```
+
+Diese Zeilen in die vorhandene Dienstdefinition übernehmen, die bestehende Konfiguration beibehalten und eine etwaige Einstellung `pull_policy: never` entfernen. Das feste Tag `0.7.6-lidarr.1` wählt die erste korrigierte Version.
+
+Mit `docker compose pull umlautadaptarr` und anschließend `docker compose up -d --no-deps umlautadaptarr` aktualisieren. Die Veröffentlichung eines Images löst keinen Neustart laufender Container aus.
+
+Der [Workflow](.github/workflows/ghcr.yml) verwendet das neueste reguläre GitHub-Release dieses Forks im Format `vX.Y.Z-lidarr.N`. Der Commit muss zum Standardzweig gehören. Nach den Katalogtests veröffentlicht der Workflow die Version und den Commit-Tag `sha-<Commit>`, zuletzt `latest`. Ein manueller Lauf auf dem Standardzweig verwendet ebenfalls das neueste reguläre Release. Änderungen am Originalprojekt sind vor einem neuen Release in den Fork zu übernehmen und zu prüfen.
+
+### Lokaler Build und Test des Forks
 
 Im Stammverzeichnis des ausgecheckten Forks ausführen. Docker und ein Internetzugang für die Basisimages und NuGet-Pakete werden für den Build benötigt. Der Lasttest arbeitet mit künstlichen Daten und ohne Netzwerk.
 
@@ -22,7 +38,7 @@ docker build -t umlautadaptarr:0.7.6-lidarr.1 .
 
 Der Lasttest prüft drei Durchläufe mit je 75.000 Veröffentlichungen. Alternativ lässt sich die Testsuite mit `dotnet run --project tests/CatalogChecks -c Release -- --large` ausführen. Der Build vergleicht die geprüfte Programmbibliothek mit der ausgelieferten. Das Laufzeitimage enthält keine Testdaten.
 
-Für Compose das lokal erstellte Image `umlautadaptarr:0.7.6-lidarr.1` mit `pull_policy: never` einsetzen. Die bestehende Konfiguration bleibt erhalten. Für den Musikabgleich werden `Lidarr__Enabled=true`, `Lidarr__Host` und `Lidarr__ApiKey` benötigt. Zugangsdaten ausschließlich lokal bereitstellen. Vor dem Wechsel das bisherige Image und die Konfiguration für einen Rückweg aufbewahren. Der Abgleich ist erfolgreich, wenn das Protokoll `Lidarr catalogue published` und die erwartete Anzahl an Alben meldet.
+Nur bei einem lokalen Build das lokal erstellte Image `umlautadaptarr:0.7.6-lidarr.1` mit `pull_policy: never` einsetzen. Für den Musikabgleich werden `Lidarr__Enabled=true`, `Lidarr__Host` und `Lidarr__ApiKey` benötigt. Zugangsdaten ausschließlich lokal bereitstellen. Vor dem Wechsel das bisherige Image und die Konfiguration für einen Rückweg aufbewahren. Der Abgleich ist erfolgreich, wenn das Protokoll `Lidarr catalogue published` und die erwartete Anzahl an Alben meldet.
 
 ---
 
